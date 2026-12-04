@@ -176,4 +176,113 @@ function sessionlessBegin() {
   return sessionlessBegin.value;
 }
 
+// ---- source clipping geometry ---------------------------------------------
+
+test('identity alignment of an equal-sized frame needs no cropping', () => {
+  const t = core.computeSimilarity(
+    [{ x: 10, y: 10 }, { x: 90, y: 90 }],
+    [{ x: 10, y: 10 }, { x: 90, y: 90 }]
+  );
+  const clip = core.computeSourceClip({ width: 100, height: 80 }, { width: 100, height: 80 }, t);
+  assert.equal(clip.empty, false);
+  assert.equal(clip.clipped, false);
+  assert.deepEqual(
+    { sx: clip.sx, sy: clip.sy, sw: clip.sw, sh: clip.sh },
+    { sx: 0, sy: 0, sw: 100, sh: 80 }
+  );
+  assert.ok(Math.abs(clip.destArea - 100 * 80) < 1e-7);
+});
+
+test('a wider test shot keeps the scenery that aligns inside the reference', () => {
+  // The test shot is wider (600px) than the 400px reference. The shared
+  // scenery marks sit at the same physical positions (identity for those
+  // points), so after alignment the extra 200px on the right would spill past
+  // the reference frame's right edge and must be cropped only AFTER alignment.
+  const ref = { width: 400, height: 300 };
+  const wide = { width: 600, height: 300 };
+  const t = core.computeSimilarity(
+    [{ x: 150, y: 60 }, { x: 300, y: 220 }],
+    [{ x: 150, y: 60 }, { x: 300, y: 220 }]
+  );
+  const clip = core.computeSourceClip(ref, wide, t);
+  assert.equal(clip.clipped, true);
+  assert.equal(clip.empty, false);
+  // Source x in [0, 400] maps inside the frame; x in (400, 600] is cut.
+  assert.equal(clip.sx, 0);
+  assert.ok(Math.abs(clip.sw - 400) <= 1, 'sw=' + clip.sw);
+  assert.equal(clip.sy, 0);
+  assert.ok(Math.abs(clip.sh - 300) <= 1, 'sh=' + clip.sh);
+  assert.ok(Math.abs(clip.destArea - 400 * 300) < 1e-6);
+
+  // Every corner of the retained source rectangle, transformed, stays inside
+  // the reference frame — alignment happens before cropping, not after.
+  const corners = [
+    { x: clip.sx, y: clip.sy },
+    { x: clip.sx + clip.sw, y: clip.sy },
+    { x: clip.sx + clip.sw, y: clip.sy + clip.sh },
+    { x: clip.sx, y: clip.sy + clip.sh },
+  ];
+  for (const p of corners) {
+    const q = core.applySimilarity(t, p);
+    assert.ok(q.x >= -1e-6 && q.x <= ref.width + 1e-6);
+    assert.ok(q.y >= -1e-6 && q.y <= ref.height + 1e-6);
+  }
+  // The dropped right-hand scenery (source x=600) would land outside.
+  const outside = core.applySimilarity(t, { x: 600, y: 0 });
+  assert.ok(outside.x > ref.width);
+});
+
+test('rotated overlap is clipped to the reference rectangle', () => {
+  const ref = { width: 200, height: 200 };
+  const shot = { width: 200, height: 200 };
+  // A genuine 45-degree rotation about the frame centre (100, 100).
+  const c = { x: 100, y: 100 };
+  const rotate45 = (p) => {
+    const a = Math.PI / 4;
+    const dx = p.x - c.x;
+    const dy = p.y - c.y;
+    return {
+      x: c.x + dx * Math.cos(a) - dy * Math.sin(a),
+      y: c.y + dx * Math.sin(a) + dy * Math.cos(a),
+    };
+  };
+  const refA = { x: 60, y: 100 };
+  const refB = { x: 140, y: 100 };
+  const t = core.computeSimilarity([refA, refB], [rotate45(refA), rotate45(refB)]);
+  const clip = core.computeSourceClip(ref, shot, t);
+  assert.equal(clip.empty, false);
+  assert.equal(clip.clipped, true);
+  // A rotated square loses its corners, so the retained region is strictly
+  // smaller than the full frame but still covers a substantial area.
+  assert.ok(clip.destArea < 200 * 200);
+  assert.ok(clip.destArea > 200 * 200 * 0.6);
+  // Source rectangle stays within the real source bounds.
+  assert.ok(clip.sx >= 0 && clip.sy >= 0);
+  assert.ok(clip.sx + clip.sw <= shot.width);
+  assert.ok(clip.sy + clip.sh <= shot.height);
+});
+
+test('frames with no overlap at all report an empty clip', () => {
+  const t = core.computeSimilarity(
+    [{ x: 10, y: 10 }, { x: 20, y: 20 }],
+    [{ x: 10, y: 10 }, { x: 20, y: 20 }]
+  );
+  // Shift the whole image 5000px away: nothing lands in a 100px frame.
+  const away = { scale: t.scale, radians: t.radians, tx: t.tx + 5000, ty: t.ty };
+  const clip = core.computeSourceClip(
+    { width: 100, height: 100 },
+    { width: 100, height: 100 },
+    away
+  );
+  assert.equal(clip.empty, true);
+  assert.equal(clip.destArea, 0);
+});
+
+test('display fit scales both ways: narrowing shrinks, widening enlarges', () => {
+  assert.equal(core.computeDisplayFit(400, 200), 0.5);
+  assert.equal(core.computeDisplayFit(400, 800), 2);
+  assert.equal(core.computeDisplayFit(400, 400), 1);
+  assert.equal(core.computeDisplayFit(0, 800), 1, 'degenerate width falls back to 1');
+});
+
 console.log(`\n${passed} core tests passed`);

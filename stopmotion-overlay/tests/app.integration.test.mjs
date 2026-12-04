@@ -51,14 +51,34 @@ function makeElement(id) {
     dispatch(type, event) {
       return (listeners.get(type) || []).map((fn) => fn(event));
     },
+    click() {
+      this.dispatch('click', {});
+    },
     getContext() {
-      return {
-        clearRect() {}, drawImage() {}, fillText() {}, beginPath() {},
-        arc() {}, fill() {}, stroke() {}, fillRect() {},
-      };
+      return makeContext(id);
     },
   };
   return el;
+}
+
+// Recorded 2D context: tracks transform changes and every drawImage call so
+// tests can assert the aligned source-rectangle clipping. The optional
+// options.paintFailOn lets a test force a draw failure on a given canvas id.
+const drawLog = [];
+function makeContext(canvasId) {
+  return {
+    canvasId,
+    transform: [1, 0, 0, 1, 0, 0],
+    clearRect() {},
+    fillText() {}, beginPath() {}, arc() {}, fill() {}, stroke() {}, fillRect() {},
+    setTransform(a, b, c, d, e, f) { this.transform = [a, b, c, d, e, f]; },
+    drawImage(...args) {
+      if (canvasId === 'paint-fail') {
+        throw new Error('simulated draw failure on ' + canvasId);
+      }
+      drawLog.push({ canvas: canvasId, args: args.slice(), transform: this.transform.slice() });
+    },
+  };
 }
 
 class FakeFormData {
@@ -68,15 +88,17 @@ class FakeFormData {
 }
 
 function makeEnvironment(options = {}) {
+  drawLog.length = 0;
   const ids = [
     'file-ref', 'file-try', 'canvas-ref', 'canvas-try', 'hint-ref', 'hint-try',
-    'clear-ref', 'clear-try', 'marks-ref', 'marks-try', 'apply', 'opacity',
-    'opacity-value', 'status', 'stage', 'layer-ref', 'layer-try',
+    'clear-ref', 'clear-try', 'marks-ref', 'marks-try', 'apply', 'retry',
+    'opacity', 'opacity-value', 'status', 'stage', 'layer-ref', 'layer-try',
     'transform-info', 'info-scale', 'info-rotate', 'info-translate',
     'info-residual',
   ];
   const elements = new Map(ids.map((id) => [id, makeElement(id)]));
-  elements.get('stage').parentElement = { clientWidth: 800 };
+  const stageParent = { clientWidth: 800 };
+  elements.get('stage').parentElement = stageParent;
   const windowListeners = new Map();
 
   let bitmapId = 0;
@@ -145,6 +167,11 @@ function makeEnvironment(options = {}) {
     OverlayCore: core,
     createImageBitmap,
     fetch,
+    // No layout in the fake DOM; the resize path is exercised by dispatching
+    // the window 'resize' listener and changing stageParent.clientWidth.
+    ResizeObserver: function ResizeObserver() {
+      return { observe() {}, unobserve() {}, disconnect() {} };
+    },
   };
   sandbox.window = {
     OverlayCore: core,
@@ -152,9 +179,17 @@ function makeEnvironment(options = {}) {
       if (!windowListeners.has(type)) windowListeners.set(type, []);
       windowListeners.get(type).push(fn);
     },
+    dispatchResize() {
+      (windowListeners.get('resize') || []).forEach((fn) => fn());
+    },
   };
   sandbox.document = {
     getElementById: (id) => elements.get(id),
+    // Offscreen staging canvases created by the atomic paint path.
+    createElement(tag) {
+      if (tag !== 'canvas') throw new Error('unexpected element: ' + tag);
+      return makeElement('offscreen-canvas');
+    },
   };
 
   const context = vm.createContext(sandbox);
@@ -167,6 +202,8 @@ function makeEnvironment(options = {}) {
     elements,
     sandbox,
     overlay: sandbox.window.__overlay,
+    stageParent,
+    drawLog,
     stats: {
       get liveBitmapCount() { return liveBitmaps.size; },
       get peak() { return peak; },
@@ -179,20 +216,40 @@ function makeEnvironment(options = {}) {
       input.dispatch('change', { target: input });
     },
     clickApply() { probeArmed = true; elements.get('apply').dispatch('click', {}); },
+    clickRetry() { elements.get('retry').dispatch('click', {}); },
+    setViewportWidth(px) {
+      stageParent.clientWidth = px;
+      sandbox.window.dispatchResize();
+    },
+    // Force the next visible-layer publish draw to fail, exercising the
+    // keep-previous-pair rollback path.
+    armPaintFailure(canvasId) {
+      const target = elements.get(canvasId);
+      target.originalGetContext = target.getContext;
+      target.getContext = () => makeContext('paint-fail');
+    },
+    disarmPaintFailure(canvasId) {
+      const target = elements.get(canvasId);
+      if (target.originalGetContext) target.getContext = target.originalGetContext;
+    },
     setMarks(role, marks) {
       this.overlay.pending[role].marks = marks.map((p) => ({ ...p }));
     },
     // Directly install a pending pair without going through async preview
     // decoding, so interleave tests control state with full determinism.
+    // `w` gives both frames one width; `refW`/`tryW` allow differing widths
+    // (e.g. a test shot wider than the reference frame).
     injectPending(p) {
-      const refFile = goodFile(p.ref, p.w, 300);
-      const tryFile = goodFile(p.try, p.w, 300);
+      const refW = p.refW || p.w;
+      const tryW = p.tryW || p.w;
+      const refFile = goodFile(p.ref, refW, 300);
+      const tryFile = goodFile(p.try, tryW, 300);
       this.overlay.pending.ref = {
-        file: refFile, width: p.w, height: 300, previewScale: 0.9,
+        file: refFile, width: refW, height: 300, previewScale: 0.9,
         marks: p.rm.map((x) => ({ ...x })),
       };
       this.overlay.pending.try = {
-        file: tryFile, width: p.w, height: 300, previewScale: 0.9,
+        file: tryFile, width: tryW, height: 300, previewScale: 0.9,
         marks: p.tm.map((x) => ({ ...x })),
       };
     },
@@ -254,14 +311,24 @@ await test('successful swap commits two bitmaps and holds peak at three', async 
   }
 
   // The on-screen CSS transform must scale first then apply the similarity, so
-  // the marks still coincide after the responsive fit (here fit === 1).
+  // the marks still coincide after the responsive fit. Here the 800px window is
+  // wider than the 400px frame, so widening enlarges the display: fit === 2.
+  const fit = 800 / env.overlay.committed.dims.ref.width;
   const css = env.elements.get('layer-try').style.transform;
-  assert.ok(css.startsWith('scale(1) matrix('), 'unexpected transform order: ' + css);
+  assert.ok(
+    css.startsWith('scale(' + fit + ') matrix('),
+    'unexpected transform order: ' + css
+  );
   const nums = css.match(/-?\d+(\.\d+)?/g).map(Number);
   const [a, b, c, d, e, f] = nums.slice(1);
   const m = core.toCssMatrix(t);
   assert.ok(Math.abs(a - m.a) < 1e-6 && Math.abs(b - m.b) < 1e-6);
-  assert.ok(Math.abs(e - m.e) < 1e-6 && Math.abs(f - m.f) < 1e-6);
+  assert.ok(Math.abs(e - m.e * fit) < 1e-6 && Math.abs(f - m.f * fit) < 1e-6);
+  // The reference layer uses the identical fit, so the two layers stay aligned.
+  assert.equal(
+    env.elements.get('layer-ref').style.transform,
+    'scale(' + fit + ')'
+  );
 });
 
 await test('coincident marks reject the pair and leave no overlay behind', async () => {
@@ -451,6 +518,150 @@ await test('a failed preview does not poison the shared decode lock for a later 
   await settle();
   assert.ok(env.overlay.committed, 'swap still works after a failed preview');
   assert.ok(env.statusKind().includes('ok'));
+});
+
+await test('a wider test shot is aligned first and only cropped to the ref frame', async () => {
+  const env = makeEnvironment();
+  // 400x300 reference, 600x300 test shot; identical scenery marks so the extra
+  // right-hand strip is what alignment pushes past the reference edge.
+  env.injectPending({
+    ref: 'w-ref.png', try: 'w-try.png',
+    refW: 400, tryW: 600,
+    rm: [{ x: 90, y: 80 }, { x: 300, y: 210 }],
+    tm: [{ x: 90, y: 80 }, { x: 300, y: 210 }],
+  });
+  env.clickApply();
+  await settle();
+
+  assert.ok(env.overlay.committed, 'the wide pair commits');
+  const clip = env.overlay.committed.clip;
+  assert.equal(clip.clipped, true);
+  assert.ok(clip.sw <= 400 && clip.sw > 0, 'retained source width fits the frame: ' + clip.sw);
+  assert.ok(clip.sx + clip.sw <= 600, 'source rect stays inside the 600px source');
+
+  // The upper layer's staging draw must use the pixel-space similarity
+  // transform and the computed source rectangle (not the whole bitmap).
+  const alignedDraw = env.drawLog.find(
+    (d) => d.canvas === 'offscreen-canvas' && d.args.length === 9 &&
+      d.args[0] && d.args[0].width === 600
+  );
+  assert.ok(alignedDraw, 'an aligned, clipped draw of the wide bitmap exists');
+  // That draw ran under a non-identity similarity transform (alignment first).
+  assert.ok(
+    alignedDraw.transform.some((v, i) => i < 4 && Math.abs(v - (i % 2 === 0 ? 1 : 0)) > 1e-9) ||
+    Math.abs(alignedDraw.transform[4]) > 1e-9 ||
+    Math.abs(alignedDraw.transform[5]) > 1e-9,
+    'draw used the similarity transform'
+  );
+  const [, sx, sy, sw, sh] = alignedDraw.args;
+  assert.equal(sx, clip.sx);
+  assert.equal(sy, clip.sy);
+  assert.equal(sw, clip.sw);
+  assert.equal(sh, clip.sh);
+  // The visible upper layer ends up reference-frame sized, never source sized.
+  assert.equal(env.elements.get('layer-try').width, 400);
+  assert.equal(env.elements.get('layer-try').height, 300);
+  assert.ok(env.statusText().includes('裁去'), 'status mentions the crop: ' + env.statusText());
+});
+
+await test('narrowing and widening the window keeps both layers aligned', async () => {
+  const env = makeEnvironment();
+  env.injectPending({
+    ref: 'r-ref.png', try: 'r-try.png', w: 400, rm: refMarks, tm: tryMarks,
+  });
+  env.clickApply();
+  await settle();
+  const refLayer = env.elements.get('layer-ref');
+  const tryLayer = env.elements.get('layer-try');
+
+  const fitOf = (css) => Number(css.match(/scale\(([-\d.]+)\)/)[1]);
+  const initialFit = fitOf(tryLayer.style.transform);
+  assert.equal(fitOf(refLayer.style.transform), initialFit, 'both layers share the initial fit');
+
+  // Narrow: fit shrinks, and both layers use the identical new fit.
+  env.setViewportWidth(200);
+  const narrowFit = 200 / 400;
+  assert.ok(Math.abs(fitOf(refLayer.style.transform) - narrowFit) < 1e-9);
+  assert.ok(Math.abs(fitOf(tryLayer.style.transform) - narrowFit) < 1e-9);
+  // Translations inside the matrix are scaled by the same fit, so alignment
+  // survives a translated overlay rather than leaving the layers offset.
+  const t = env.overlay.committed.transform;
+  const narrowCss = tryLayer.style.transform;
+  const matrixNums = narrowCss.match(/matrix\(([^)]+)\)/)[1].split(',').map(Number);
+  assert.ok(Math.abs(matrixNums[4] - t.tx * narrowFit) < 1e-6);
+  assert.ok(Math.abs(matrixNums[5] - t.ty * narrowFit) < 1e-6);
+
+  // Widen beyond the original width: fit grows above 1 (display enlarges while
+  // the backing store keeps its original 400px-wide pixels), still identical.
+  env.setViewportWidth(1000);
+  const wideFit = 1000 / 400;
+  assert.ok(wideFit > 1);
+  assert.ok(Math.abs(fitOf(refLayer.style.transform) - wideFit) < 1e-9);
+  assert.ok(Math.abs(fitOf(tryLayer.style.transform) - wideFit) < 1e-9);
+  // Backing stores are untouched by viewport changes.
+  assert.equal(refLayer.width, 400);
+  assert.equal(tryLayer.width, 400);
+});
+
+await test('a paint failure keeps the previous pair and alignment, then retry succeeds', async () => {
+  const env = makeEnvironment();
+  env.injectPending({
+    ref: 'p1-ref.png', try: 'p1-try.png', w: 400, rm: refMarks, tm: tryMarks,
+  });
+  env.clickApply();
+  await settle();
+  const first = env.overlay.committed;
+  assert.ok(first, 'first pair commits');
+
+  // A second, healthy pair whose visible publish draw is forced to fail.
+  env.injectPending({
+    ref: 'p2-ref.png', try: 'p2-try.png', w: 420,
+    rm: [{ x: 10, y: 10 }, { x: 60, y: 60 }],
+    tm: [{ x: 12, y: 8 }, { x: 50, y: 64 }],
+  });
+  env.armPaintFailure('layer-try');
+  env.clickApply();
+  await settle();
+  env.disarmPaintFailure('layer-try');
+
+  assert.equal(env.overlay.committed, first, 'failed paint keeps the previous overlay');
+  assert.ok(env.statusKind().includes('error'));
+  assert.ok(env.statusText().includes('绘制失败'));
+  assert.equal(env.elements.get('retry').hidden, false, 'retry button is offered');
+  assert.equal(env.stats.liveBitmapCount, 0, 'failed paint releases its bitmaps');
+  assert.equal(env.overlay.slots.size, 0, 'failed paint releases its slots');
+
+  // Retry the exact same pending pair without changing the selection.
+  env.clickRetry();
+  await settle();
+  assert.notEqual(env.overlay.committed, first, 'retry commits the new pair');
+  assert.equal(env.overlay.committed.dims.ref.width, 420);
+  assert.ok(env.statusKind().includes('ok'), 'retry succeeds: ' + env.statusText());
+  assert.equal(env.elements.get('retry').hidden, true, 'retry button hides after success');
+});
+
+await test('a reference-layer paint failure is reported with its role and keeps the old pair', async () => {
+  const env = makeEnvironment();
+  env.injectPending({
+    ref: 'q1-ref.png', try: 'q1-try.png', w: 400, rm: refMarks, tm: tryMarks,
+  });
+  env.clickApply();
+  await settle();
+  const first = env.overlay.committed;
+
+  env.injectPending({
+    ref: 'q2-ref.png', try: 'q2-try.png', w: 410,
+    rm: [{ x: 5, y: 5 }, { x: 55, y: 55 }],
+    tm: [{ x: 8, y: 2 }, { x: 40, y: 60 }],
+  });
+  env.armPaintFailure('layer-ref');
+  env.clickApply();
+  await settle();
+  env.disarmPaintFailure('layer-ref');
+
+  assert.equal(env.overlay.committed, first);
+  assert.ok(env.statusText().includes('参考帧绘制失败'), env.statusText());
+  assert.equal(env.stats.liveBitmapCount, 0);
 });
 
 console.log(`\n${passed} app.js integration tests passed`);

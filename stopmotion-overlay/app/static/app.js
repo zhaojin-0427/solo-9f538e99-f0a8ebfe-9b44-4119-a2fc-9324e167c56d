@@ -8,8 +8,18 @@
 //   * Previews and swap probes share one serial lock, so at most one transient
 //     bitmap exists at a time; a swap briefly holds its two new bitmaps
 //     together (peak 2), always within the cap of three.
-//   * Canvas backing stores are draw targets, not "decoded images", and the
-//     previews are deliberately downscaled.
+//   * Canvas backing stores (visible layers and the offscreen staging canvases
+//     used to make a swap atomic) are draw targets, not "decoded images".
+//
+// Overlay geometry:
+//   * The two scenery marks are aligned in original full-resolution pixel
+//     coordinates via the similarity transform; nothing is cropped first.
+//   * Only the source rectangle that lands inside the reference frame after
+//     alignment is drawn into the upper layer, so a wider test-shot frame can
+//     no longer make scenery silently disappear behind a clipped canvas.
+//   * Both layers use the same responsive display fit for every window width;
+//     widening the window enlarges the display while the backing stores keep
+//     the original detail.
 
 (function () {
   'use strict';
@@ -34,6 +44,7 @@
     marksRef: document.getElementById('marks-ref'),
     marksTry: document.getElementById('marks-try'),
     apply: document.getElementById('apply'),
+    retry: document.getElementById('retry'),
     opacity: document.getElementById('opacity'),
     opacityValue: document.getElementById('opacity-value'),
     status: document.getElementById('status'),
@@ -65,6 +76,12 @@
   function setStatus(text, kind) {
     el.status.textContent = text || '';
     el.status.className = 'status' + (kind ? ' ' + kind : '');
+    // A failed attempt leaves the pending selection untouched, so the same
+    // pair can be retried directly; the button only appears for real failures
+    // while a pair is actually selected.
+    if (el.retry) {
+      el.retry.hidden = !(kind === 'error' && !el.apply.disabled);
+    }
   }
 
   function reasonText(code, detail) {
@@ -288,19 +305,38 @@
     }
   }
 
-  function fitStage() {
-    if (!committed) return;
-    const { width, height } = committed.dims.ref;
+  function makePaintError(role, cause) {
+    const err = new Error((cause && cause.message) || 'canvas 绘制失败');
+    err.overlayRole = role;
+    err.overlayPaint = true;
+    return err;
+  }
+
+  function createOffscreen(width, height) {
+    const canvas = document.createElement('canvas');
+    canvas.width = width;
+    canvas.height = height;
+    return canvas;
+  }
+
+  function fitStage(stateArg) {
+    const state = stateArg || committed;
+    if (!state || !state.dims) return;
+    const { width, height } = state.dims.ref;
     const available = el.stage.parentElement.clientWidth || width;
-    const fit = Math.min(1, available / width);
-    el.stage.style.width = Math.round(width * fit) + 'px';
-    el.stage.style.height = Math.round(height * fit) + 'px';
+    // Any positive fit is allowed: narrowing the window shrinks both layers,
+    // widening it enlarges them. The backing stores keep the original pixels,
+    // so a wider window simply shows the same detail at a larger display size.
+    const fit = core.computeDisplayFit(width, available);
+    el.stage.style.width = width * fit + 'px';
+    el.stage.style.height = height * fit + 'px';
 
     el.layerRef.style.transform = 'scale(' + fit + ')';
     el.layerRef.style.transformOrigin = '0 0';
     // CSS transforms apply left-to-right, so scale the coordinate system first,
     // then express the similarity in those scaled units (translation included).
-    const m = core.toCssMatrix(committed.transform);
+    // Both layers receive the identical fit, so they can never drift apart.
+    const m = core.toCssMatrix(state.transform);
     const mf = {
       a: m.a, b: m.b, c: m.c, d: m.d,
       e: m.e * fit, f: m.f * fit,
@@ -310,23 +346,86 @@
       'scale(' + fit + ') matrix(' +
       [mf.a, mf.b, mf.c, mf.d, mf.e, mf.f].map((n) => n.toFixed(6)).join(', ') + ')';
   }
+  if (typeof ResizeObserver === 'function') {
+    // The observer passes an entries array as its first argument; fitStage must
+    // ignore it and always re-fit the currently committed overlay.
+    const stageResizeObserver = new ResizeObserver(() => fitStage());
+    stageResizeObserver.observe(el.stage.parentElement);
+  }
   window.addEventListener('resize', fitStage);
 
-  // Paint both freshly decoded bitmaps onto the stage canvases, then release
-  // them: the canvas backing stores retain the pixels without counting as
-  // decoded images.
-  function paintOverlay(refBitmap, tryBitmap) {
-    el.layerRef.width = refBitmap.width;
-    el.layerRef.height = refBitmap.height;
-    el.layerRef.getContext('2d').drawImage(refBitmap, 0, 0);
+  // Paint the next pair into offscreen staging canvases and only publish them
+  // once BOTH succeeded. Any failure leaves the previously committed pair (and
+  // its alignment numbers) untouched, so the user can fix the problem and retry.
+  //
+  // The reference layer keeps its original pixels one-to-one. The test-shot
+  // layer is a reference-frame-sized canvas into which we draw only the source
+  // rectangle that, after the similarity transform, lands inside the reference
+  // frame — scenery is never cropped before alignment, only afterwards.
+  function paintOverlay(refBitmap, tryBitmap, nextCommitted) {
+    const refW = refBitmap.width;
+    const refH = refBitmap.height;
+    const clip = nextCommitted.clip;
 
-    el.layerTry.width = refBitmap.width;
-    el.layerTry.height = refBitmap.height;
-    el.layerTry.getContext('2d').drawImage(tryBitmap, 0, 0);
+    const refStaging = createOffscreen(refW, refH);
+    try {
+      refStaging.getContext('2d').drawImage(refBitmap, 0, 0);
+    } catch (err) {
+      throw makePaintError('ref', err);
+    }
+
+    const tryStaging = createOffscreen(refW, refH);
+    const tryCtx = tryStaging.getContext('2d');
+    try {
+      if (!clip.empty) {
+        const m = core.toCssMatrix(nextCommitted.transform);
+        // Pixel-space similarity: setTransform(a, b, c, d, e, f) maps source
+        // pixels to reference-frame pixels, so drawing the uncropped source
+        // rectangle reproduces the aligned image minus the out-of-frame part.
+        tryCtx.setTransform(m.a, m.b, m.c, m.d, m.e, m.f);
+        tryCtx.drawImage(
+          tryBitmap,
+          clip.sx, clip.sy, clip.sw, clip.sh,
+          clip.sx, clip.sy, clip.sw, clip.sh
+        );
+        tryCtx.setTransform(1, 0, 0, 1, 0, 0);
+      }
+    } catch (err) {
+      throw makePaintError('try', err);
+    }
+
+    // Snapshot the currently visible pair so an unlikely publish failure can
+    // restore the exact previous screen.
+    const rollbackRef = committed
+      ? createOffscreen(el.layerRef.width, el.layerRef.height)
+      : null;
+    const rollbackTry = committed
+      ? createOffscreen(el.layerTry.width, el.layerTry.height)
+      : null;
+    try {
+      if (rollbackRef) rollbackRef.getContext('2d').drawImage(el.layerRef, 0, 0);
+      if (rollbackTry) rollbackTry.getContext('2d').drawImage(el.layerTry, 0, 0);
+
+      el.layerRef.width = refW;
+      el.layerRef.height = refH;
+      el.layerRef.getContext('2d').drawImage(refStaging, 0, 0);
+
+      el.layerTry.width = refW;
+      el.layerTry.height = refH;
+      el.layerTry.getContext('2d').drawImage(tryStaging, 0, 0);
+    } catch (err) {
+      if (rollbackRef && el.layerRef.width === rollbackRef.width) {
+        el.layerRef.getContext('2d').drawImage(rollbackRef, 0, 0);
+      }
+      if (rollbackTry && el.layerTry.width === rollbackTry.width) {
+        el.layerTry.getContext('2d').drawImage(rollbackTry, 0, 0);
+      }
+      throw makePaintError(err.overlayPaint ? err.overlayRole : 'ref', err);
+    }
 
     el.stage.classList.remove('empty');
     el.opacity.disabled = false;
-    fitStage();
+    fitStage(nextCommitted);
     el.layerTry.style.opacity = String(Number(el.opacity.value) / 100);
   }
 
@@ -429,8 +528,10 @@
       return;
     }
 
-    // 4) Similarity transform from the four marks.
+    // 4) Similarity transform from the four marks, plus the source rectangle
+    //    needed so the upper layer keeps only pixels aligned inside the ref.
     let transform;
+    let clip;
     try {
       transform = core.computeSimilarity(pair.refMarks, pair.tryMarks);
     } catch (err) {
@@ -441,11 +542,40 @@
       if (session.isCurrent(gen)) setStatus(err.message, 'error');
       return;
     }
+    try {
+      clip = core.computeSourceClip(
+        { width: refDecoded.width, height: refDecoded.height },
+        { width: tryDecoded.width, height: tryDecoded.height },
+        transform
+      );
+    } catch (err) {
+      refDecoded.bitmap.close();
+      tryDecoded.bitmap.close();
+      slots.release(refDecoded.token);
+      slots.release(tryDecoded.token);
+      if (session.isCurrent(gen)) setStatus(reasonText('paint-try-failed', err.message), 'error');
+      return;
+    }
+    if (clip.empty) {
+      refDecoded.bitmap.close();
+      tryDecoded.bitmap.close();
+      slots.release(refDecoded.token);
+      slots.release(tryDecoded.token);
+      if (session.isCurrent(gen)) {
+        setStatus(
+          reasonText('no-overlap', '对位后试拍帧没有任何像素落在参考帧范围内，请重新标记后重试'),
+          'error'
+        );
+      }
+      return;
+    }
 
-    // 5) Atomic commit: compute the new state, paint both canvases, then close
-    //    the bitmaps and release their slots. The previous overlay needs no
-    //    explicit cleanup because it never held decoded bitmaps.
-    committed = {
+    // 5) Atomic commit: build the next state, paint both layers offscreen and
+    //    publish only after both succeed. `committed` is assigned only after a
+    //    successful paint, so a draw failure leaves the previous pair and its
+    //    alignment numbers exactly as they were; the bitmaps/slots are always
+    //    released on every path.
+    const nextCommitted = {
       dims: {
         ref: { width: refDecoded.width, height: refDecoded.height },
         try: { width: tryDecoded.width, height: tryDecoded.height },
@@ -455,23 +585,47 @@
         try: pair.tryMarks.map((p) => ({ ...p })),
       },
       transform,
+      clip: {
+        sx: clip.sx, sy: clip.sy, sw: clip.sw, sh: clip.sh,
+        destArea: clip.destArea, clipped: clip.clipped,
+      },
     };
-    paintOverlay(refDecoded.bitmap, tryDecoded.bitmap);
+    try {
+      paintOverlay(refDecoded.bitmap, tryDecoded.bitmap, nextCommitted);
+    } catch (err) {
+      refDecoded.bitmap.close();
+      tryDecoded.bitmap.close();
+      slots.release(refDecoded.token);
+      slots.release(tryDecoded.token);
+      if (session.isCurrent(gen)) {
+        const code = err.overlayRole === 'ref' ? 'paint-ref-failed' : 'paint-try-failed';
+        setStatus(reasonText(code, err.message + '；可调整后直接重试'), 'error');
+      }
+      return;
+    }
+
     refDecoded.bitmap.close();
     tryDecoded.bitmap.close();
     slots.release(refDecoded.token);
     slots.release(tryDecoded.token);
 
+    committed = nextCommitted;
     session.commit(gen);
     renderCommitted();
     setStatus(
       '整对换上成功：缩放 ' + transform.scale.toFixed(4) +
-      ' ×，旋转 ' + transform.degrees.toFixed(2) + '°',
+      ' ×，旋转 ' + transform.degrees.toFixed(2) + '°' +
+      (clip.clipped ? '（超出参考帧的部分已按对位裁去）' : ''),
       'ok'
     );
   }
 
   el.apply.addEventListener('click', () => { void applySwap(); });
+  if (el.retry) {
+    el.retry.addEventListener('click', () => {
+      if (!el.apply.disabled) el.apply.click();
+    });
+  }
 
   // Expose internals for automated self-tests (harmless in normal use).
   window.__overlay = {
